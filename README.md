@@ -134,21 +134,27 @@ Prediction
 > Replace with your screenshot
 
 ```text
-assets/accuracy.png
+CNN Model:
 ```
+![Accuracy](results/cnn/accuracy.png)
 
-```markdown
-![Accuracy](assets/accuracy.png)
 ```
+```text
+Transfer Model:
+```
+![Accuracy](results/transfer/accuracy.png)
 
 ---
 
-## Training Loss
-
-```markdown
-![Loss](assets/loss.png)
+##Training Loss
+```text
+CNN Model:
 ```
-
+![Loss](results/cnn/loss.png)
+```text
+Transfer Model:
+```
+![Loss](results/transfer/loss.png)
 ---
 
 ## Confusion Matrix
