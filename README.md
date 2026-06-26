@@ -133,14 +133,10 @@ This project evaluates and compares the performance of a Custom CNN and a Transf
 🎯 Training Accuracy
 
 🧠 Custom CNN
-```
-
 ![Accuracy](results/cnn/accuracy.png)
 
 
-
 🚀 Transfer Learning
-```
 ![Accuracy](results/transfer/accuracy.png)
 
 
