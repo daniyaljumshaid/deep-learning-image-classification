@@ -1,0 +1,993 @@
+Python Code Deliverable: Data Preprocessing, Training, Evaluation
+
+This file contains the required Python code for data preprocessing, training, and evaluation.
+
+================================================================================
+File: preprocessing/image_ops.py
+================================================================================
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+
+def load_image(path: Path) -> np.ndarray:
+    image = cv2.imread(str(path))
+    if image is None:
+        raise ValueError(f"Failed to read image: {path}")
+    return image
+
+
+def preprocess_image(
+    image: np.ndarray,
+    img_size: tuple[int, int],
+    use_grayscale: bool,
+    apply_denoise: bool,
+    apply_threshold: bool,
+) -> np.ndarray:
+    if use_grayscale:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if apply_denoise:
+            image = cv2.fastNlMeansDenoising(
+                image, None, h=10, templateWindowSize=7, searchWindowSize=21
+            )
+        if apply_threshold:
+            _, image = cv2.threshold(
+                image, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            )
+    else:
+        if apply_denoise:
+            image = cv2.fastNlMeansDenoisingColored(
+                image, None, h=10, hColor=10, templateWindowSize=7, searchWindowSize=21
+            )
+
+    image = cv2.resize(image, img_size, interpolation=cv2.INTER_AREA)
+    return image
+
+
+def save_image(path: Path, image: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), image)
+
+
+def preprocess_for_model(
+    path: Path,
+    img_size: tuple[int, int],
+    use_grayscale: bool,
+    apply_denoise: bool,
+    apply_threshold: bool,
+    target_channels: int,
+) -> np.ndarray:
+    image = load_image(path)
+    image = preprocess_image(
+        image,
+        img_size=img_size,
+        use_grayscale=use_grayscale,
+        apply_denoise=apply_denoise,
+        apply_threshold=apply_threshold,
+    )
+
+    if image.ndim == 2:
+        image = image[:, :, None]
+
+    if target_channels == 3 and image.shape[2] == 1:
+        image = np.repeat(image, 3, axis=2)
+
+    image = image.astype("float32") / 255.0
+    return image
+
+================================================================================
+File: preprocessing/prepare_dataset.py
+================================================================================
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from config import (
+    APPLY_DENOISE,
+    APPLY_THRESHOLD,
+    IMG_SIZE,
+    LABELS_FILE,
+    PROCESSED_DIR,
+    RAW_DIR,
+    SUPPORTED_EXTS,
+    USE_GRAYSCALE,
+)
+from preprocessing.image_ops import load_image, preprocess_image, save_image
+
+
+def load_or_create_labels(raw_dir: Path, labels_file: Path) -> list[str]:
+    if labels_file.exists():
+        labels = [line.strip() for line in labels_file.read_text().splitlines()]
+        labels = [label for label in labels if label]
+        if not labels:
+            raise ValueError("labels.txt is empty. Add class names or delete the file.")
+        return labels
+
+    labels = sorted([p.name for p in raw_dir.iterdir() if p.is_dir()])
+    if not labels:
+        raise ValueError("No class folders found in dataset/raw.")
+
+    labels_file.write_text("\n".join(labels))
+    return labels
+
+
+def iter_images(folder: Path) -> list[Path]:
+    return [
+        path
+        for path in folder.rglob("*")
+        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTS
+    ]
+
+
+def preprocess_dataset(overwrite: bool) -> None:
+    # Load class labels and create processed folders.
+    labels = load_or_create_labels(RAW_DIR, LABELS_FILE)
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+
+    total = 0
+    skipped = 0
+
+    for label in labels:
+        input_dir = RAW_DIR / label
+        output_dir = PROCESSED_DIR / label
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        if not input_dir.exists():
+            raise ValueError(f"Missing class folder: {input_dir}")
+
+        for image_path in iter_images(input_dir):
+            output_path = output_dir / f"{image_path.stem}.png"
+            if output_path.exists() and not overwrite:
+                skipped += 1
+                continue
+
+            # Apply preprocessing to each raw image.
+            image = load_image(image_path)
+            processed = preprocess_image(
+                image,
+                img_size=IMG_SIZE,
+                use_grayscale=USE_GRAYSCALE,
+                apply_denoise=APPLY_DENOISE,
+                apply_threshold=APPLY_THRESHOLD,
+            )
+            save_image(output_path, processed)
+            total += 1
+
+    print(f"Processed images: {total}")
+    print(f"Skipped images (already processed): {skipped}")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Preprocess raw images.")
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite already processed images.",
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    preprocess_dataset(overwrite=args.overwrite)
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+File: preprocessing/split_dataset.py
+================================================================================
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import random
+
+from config import (
+    BASE_DIR,
+    LABELS_FILE,
+    PROCESSED_DIR,
+    RANDOM_SEED,
+    SUPPORTED_EXTS,
+    TEST_SPLIT,
+    TRAIN_SPLIT,
+    VAL_SPLIT,
+    SPLITS_FILE,
+)
+
+
+def load_labels(labels_file: Path) -> list[str]:
+    labels = [line.strip() for line in labels_file.read_text().splitlines()]
+    labels = [label for label in labels if label]
+    if not labels:
+        raise ValueError("labels.txt is empty. Run preprocessing first.")
+    return labels
+
+
+def collect_files(labels: list[str]) -> tuple[list[Path], list[str]]:
+    file_paths: list[Path] = []
+    file_labels: list[str] = []
+
+    for label in labels:
+        class_dir = PROCESSED_DIR / label
+        if not class_dir.exists():
+            raise ValueError(f"Missing processed folder: {class_dir}")
+
+        for path in class_dir.rglob("*"):
+            if path.is_file() and path.suffix.lower() in SUPPORTED_EXTS:
+                file_paths.append(path)
+                file_labels.append(label)
+
+    if not file_paths:
+        raise ValueError("No processed images found. Run preprocessing first.")
+
+    return file_paths, file_labels
+
+
+def build_splits() -> dict:
+    labels = load_labels(LABELS_FILE)
+    file_paths, file_labels = collect_files(labels)
+
+    # Build per-class splits to keep balance even with small class counts.
+    rng = random.Random(RANDOM_SEED)
+    by_label: dict[str, list[Path]] = {label: [] for label in labels}
+    for path, label in zip(file_paths, file_labels):
+        by_label[label].append(path)
+
+    train_paths: list[Path] = []
+    val_paths: list[Path] = []
+    test_paths: list[Path] = []
+
+    for label, paths in by_label.items():
+        if not paths:
+            raise ValueError(f"No images found for class: {label}")
+
+        rng.shuffle(paths)
+        total = len(paths)
+
+        if total < 3:
+            raise ValueError(
+                f"Not enough images for class '{label}'. Need at least 3, got {total}."
+            )
+
+        # Ensure at least one sample in each split for small datasets.
+        val_count = max(1, int(round(total * VAL_SPLIT)))
+        test_count = max(1, int(round(total * TEST_SPLIT)))
+        if val_count + test_count >= total:
+            val_count = 1
+            test_count = 1
+
+        train_count = total - val_count - test_count
+        train_paths.extend(paths[:train_count])
+        val_paths.extend(paths[train_count : train_count + val_count])
+        test_paths.extend(paths[train_count + val_count :])
+
+    def to_records(paths: list[Path]) -> list[dict]:
+        records: list[dict] = []
+        for path in paths:
+            rel_path = path.relative_to(BASE_DIR).as_posix()
+            label = path.parent.name
+            records.append({"path": rel_path, "label": label})
+        return records
+
+    return {
+        "train": to_records(train_paths),
+        "val": to_records(val_paths),
+        "test": to_records(test_paths),
+    }
+
+
+def main() -> None:
+    # Save a stable train/val/test split to JSON.
+    splits = build_splits()
+    SPLITS_FILE.write_text(json.dumps(splits, indent=2))
+    print(f"Saved dataset splits to {SPLITS_FILE}")
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+File: training/data_pipeline.py
+================================================================================
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import tensorflow as tf
+
+from config import BASE_DIR, IMG_SIZE, LABELS_FILE, RANDOM_SEED, SPLITS_FILE, USE_GRAYSCALE
+
+_AUGMENTER = tf.keras.Sequential(
+    [
+        tf.keras.layers.RandomRotation(0.08),
+        tf.keras.layers.RandomZoom(0.1),
+        tf.keras.layers.RandomTranslation(0.1, 0.1),
+    ],
+    name="augmenter",
+)
+
+
+def load_labels(labels_file: Path) -> list[str]:
+    labels = [line.strip() for line in labels_file.read_text().splitlines()]
+    labels = [label for label in labels if label]
+    if not labels:
+        raise ValueError("labels.txt is empty. Run preprocessing first.")
+    return labels
+
+
+def load_split(split_name: str) -> tuple[list[str], list[int], dict[str, int]]:
+    splits = json.loads(SPLITS_FILE.read_text())
+    if split_name not in splits:
+        raise ValueError(f"Split '{split_name}' not found in splits.json")
+
+    labels = load_labels(LABELS_FILE)
+    label_to_index = {label: idx for idx, label in enumerate(labels)}
+
+    file_paths: list[str] = []
+    label_indices: list[int] = []
+
+    for item in splits[split_name]:
+        file_paths.append(str(BASE_DIR / item["path"]))
+        label_indices.append(label_to_index[item["label"]])
+
+    return file_paths, label_indices, label_to_index
+
+
+def decode_image(path: tf.Tensor, channels: int) -> tf.Tensor:
+    # Read and normalize an image for model input.
+    image_bytes = tf.io.read_file(path)
+    image = tf.image.decode_image(
+        image_bytes, channels=channels, expand_animations=False
+    )
+    image.set_shape([None, None, channels])
+    image = tf.image.resize(image, IMG_SIZE, method=tf.image.ResizeMethod.BILINEAR)
+    image = tf.cast(image, tf.float32) / 255.0
+    return image
+
+
+def apply_augmentation(image: tf.Tensor) -> tf.Tensor:
+    # Apply data augmentation for better generalization.
+    image = _AUGMENTER(image, training=True)
+    image = tf.image.random_brightness(image, max_delta=0.15)
+    image = tf.clip_by_value(image, 0.0, 1.0)
+    return image
+
+
+def build_dataset(
+    split_name: str,
+    batch_size: int,
+    shuffle: bool,
+    augment: bool,
+    force_rgb: bool = False,
+) -> tuple[tf.data.Dataset, dict[str, int]]:
+    file_paths, label_indices, label_to_index = load_split(split_name)
+
+    channels = 1 if USE_GRAYSCALE else 3
+
+    ds = tf.data.Dataset.from_tensor_slices((file_paths, label_indices))
+    if shuffle:
+        ds = ds.shuffle(len(file_paths), seed=RANDOM_SEED, reshuffle_each_iteration=True)
+
+    def load_fn(path: tf.Tensor, label: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+        image = decode_image(path, channels=channels)
+        if force_rgb and channels == 1:
+            image = tf.image.grayscale_to_rgb(image)
+        if augment:
+            image = apply_augmentation(image)
+        return image, label
+
+    ds = ds.map(load_fn, num_parallel_calls=tf.data.AUTOTUNE)
+    ds = ds.batch(batch_size).prefetch(tf.data.AUTOTUNE)
+    return ds, label_to_index
+
+================================================================================
+File: training/train_cnn.py
+================================================================================
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import tensorflow as tf
+
+from config import IMG_SIZE, MODELS_DIR, RESULTS_DIR, USE_GRAYSCALE
+from models.cnn_model import build_cnn_model
+from training.data_pipeline import build_dataset
+
+
+def plot_history(history: dict, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    plt.figure()
+    plt.plot(history.get("accuracy", []), label="train")
+    plt.plot(history.get("val_accuracy", []), label="val")
+    plt.title("Accuracy")
+    plt.xlabel("Epoch")
+    plt.ylabel("Accuracy")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_dir / "accuracy.png")
+    plt.close()
+
+    plt.figure()
+    plt.plot(history.get("loss", []), label="train")
+    plt.plot(history.get("val_loss", []), label="val")
+    plt.title("Loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_dir / "loss.png")
+    plt.close()
+
+
+def save_history(history: dict, output_path: Path) -> None:
+    serializable = {key: [float(v) for v in values] for key, values in history.items()}
+    output_path.write_text(json.dumps(serializable, indent=2))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train a custom CNN model.")
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--learning_rate", type=float, default=1e-3)
+    parser.add_argument("--dropout", type=float, default=0.3)
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+
+    # Build training and validation datasets.
+    channels = 1 if USE_GRAYSCALE else 3
+    input_shape = (IMG_SIZE[0], IMG_SIZE[1], channels)
+
+    train_ds, label_to_index = build_dataset(
+        split_name="train",
+        batch_size=args.batch_size,
+        shuffle=True,
+        augment=True,
+    )
+    val_ds, _ = build_dataset(
+        split_name="val",
+        batch_size=args.batch_size,
+        shuffle=False,
+        augment=False,
+    )
+
+    # Create and compile the CNN model.
+    model = build_cnn_model(
+        input_shape=input_shape,
+        num_classes=len(label_to_index),
+        dropout_rate=args.dropout,
+    )
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=args.learning_rate),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"],
+    )
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir = RESULTS_DIR / "cnn"
+
+    # Train with early stopping and best-model saving.
+    callbacks = [
+        tf.keras.callbacks.ModelCheckpoint(
+            filepath=str(MODELS_DIR / "cnn_best.keras"),
+            monitor="val_accuracy",
+            save_best_only=True,
+        ),
+        tf.keras.callbacks.EarlyStopping(
+            monitor="val_accuracy",
+            patience=6,
+            restore_best_weights=True,
+        ),
+        tf.keras.callbacks.ReduceLROnPlateau(
+            monitor="val_loss",
+            factor=0.5,
+            patience=3,
+            min_lr=1e-6,
+        ),
+    ]
+
+    start_time = time.time()
+    history = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=args.epochs,
+        callbacks=callbacks,
+    )
+    duration = time.time() - start_time
+
+    # Save training history and plots.
+    history_data = history.history
+    history_data["training_time_sec"] = [float(duration)]
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    save_history(history_data, output_dir / "history.json")
+    plot_history(history_data, output_dir)
+
+    print(f"Training completed in {duration:.2f} seconds")
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+File: training/train_transfer.py
+================================================================================
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import tensorflow as tf
+
+from config import IMG_SIZE, MODELS_DIR, RESULTS_DIR, USE_GRAYSCALE
+from models.transfer_model import build_transfer_model, unfreeze_from
+from training.data_pipeline import build_dataset
+
+
+def plot_history(history: dict, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    plt.figure()
+    plt.plot(history.get("accuracy", []), label="train")
+    plt.plot(history.get("val_accuracy", []), label="val")
+    plt.title("Accuracy")
+    plt.xlabel("Epoch")
+    plt.ylabel("Accuracy")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_dir / "accuracy.png")
+    plt.close()
+
+    plt.figure()
+    plt.plot(history.get("loss", []), label="train")
+    plt.plot(history.get("val_loss", []), label="val")
+    plt.title("Loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_dir / "loss.png")
+    plt.close()
+
+
+def save_history(history: dict, output_path: Path) -> None:
+    serializable = {key: [float(v) for v in values] for key, values in history.items()}
+    output_path.write_text(json.dumps(serializable, indent=2))
+
+
+def merge_histories(*histories: tf.keras.callbacks.History) -> dict:
+    merged: dict[str, list[float]] = {}
+    for history in histories:
+        for key, values in history.history.items():
+            merged.setdefault(key, [])
+            merged[key].extend([float(v) for v in values])
+    return merged
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train a transfer learning model.")
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--warmup_epochs", type=int, default=5)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--learning_rate", type=float, default=1e-3)
+    parser.add_argument("--fine_tune_lr", type=float, default=1e-4)
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument(
+        "--base_model",
+        type=str,
+        default="MobileNetV2",
+        choices=["MobileNetV2", "ResNet50"],
+    )
+    parser.add_argument(
+        "--fine_tune_at",
+        type=int,
+        default=100,
+        help="Layer index to start fine-tuning from.",
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+
+    # Build datasets and force RGB for transfer learning backbones.
+    input_shape = (IMG_SIZE[0], IMG_SIZE[1], 3)
+
+    train_ds, label_to_index = build_dataset(
+        split_name="train",
+        batch_size=args.batch_size,
+        shuffle=True,
+        augment=True,
+        force_rgb=USE_GRAYSCALE,
+    )
+    val_ds, _ = build_dataset(
+        split_name="val",
+        batch_size=args.batch_size,
+        shuffle=False,
+        augment=False,
+        force_rgb=USE_GRAYSCALE,
+    )
+
+    # Build transfer model and warm up the classifier head.
+    model, base_model = build_transfer_model(
+        input_shape=input_shape,
+        num_classes=len(label_to_index),
+        base_name=args.base_model,
+        dropout_rate=args.dropout,
+    )
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=args.learning_rate),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"],
+    )
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir = RESULTS_DIR / "transfer"
+
+    checkpoint = tf.keras.callbacks.ModelCheckpoint(
+        filepath=str(MODELS_DIR / "transfer_best.keras"),
+        monitor="val_accuracy",
+        save_best_only=True,
+    )
+
+    start_time = time.time()
+    warmup_history = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=args.warmup_epochs,
+        callbacks=[checkpoint],
+    )
+
+    if args.epochs > args.warmup_epochs:
+        # Fine-tune top layers for better task adaptation.
+        unfreeze_from(base_model, args.fine_tune_at)
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(learning_rate=args.fine_tune_lr),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+
+        fine_tune_history = model.fit(
+            train_ds,
+            validation_data=val_ds,
+            initial_epoch=args.warmup_epochs,
+            epochs=args.epochs,
+            callbacks=[
+                checkpoint,
+                tf.keras.callbacks.EarlyStopping(
+                    monitor="val_accuracy",
+                    patience=5,
+                    restore_best_weights=True,
+                ),
+                tf.keras.callbacks.ReduceLROnPlateau(
+                    monitor="val_loss",
+                    factor=0.5,
+                    patience=3,
+                    min_lr=1e-6,
+                ),
+            ],
+        )
+
+        history_data = merge_histories(warmup_history, fine_tune_history)
+    else:
+        history_data = merge_histories(warmup_history)
+
+    duration = time.time() - start_time
+    history_data["training_time_sec"] = [float(duration)]
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    save_history(history_data, output_dir / "history.json")
+    plot_history(history_data, output_dir)
+
+    print(f"Training completed in {duration:.2f} seconds")
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+File: training/tune_cnn.py
+================================================================================
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+import tensorflow as tf
+
+from config import IMG_SIZE, RESULTS_DIR, USE_GRAYSCALE
+from models.cnn_model import build_cnn_model
+from training.data_pipeline import build_dataset
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Simple CNN hyperparameter tuning.")
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch_size", type=int, default=32)
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+
+    channels = 1 if USE_GRAYSCALE else 3
+    input_shape = (IMG_SIZE[0], IMG_SIZE[1], channels)
+
+    train_ds, label_to_index = build_dataset(
+        split_name="train",
+        batch_size=args.batch_size,
+        shuffle=True,
+        augment=True,
+    )
+    val_ds, _ = build_dataset(
+        split_name="val",
+        batch_size=args.batch_size,
+        shuffle=False,
+        augment=False,
+    )
+
+    search_space = [
+        {"learning_rate": 1e-3, "dropout": 0.3},
+        {"learning_rate": 5e-4, "dropout": 0.4},
+        {"learning_rate": 1e-4, "dropout": 0.2},
+    ]
+
+    results = []
+
+    # Train small runs to compare simple hyperparameter choices.
+    for params in search_space:
+        model = build_cnn_model(
+            input_shape=input_shape,
+            num_classes=len(label_to_index),
+            dropout_rate=params["dropout"],
+        )
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(learning_rate=params["learning_rate"]),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+
+        history = model.fit(
+            train_ds,
+            validation_data=val_ds,
+            epochs=args.epochs,
+            verbose=0,
+        )
+
+        best_val_acc = max(history.history.get("val_accuracy", [0.0]))
+        results.append(
+            {
+                "learning_rate": params["learning_rate"],
+                "dropout": params["dropout"],
+                "best_val_accuracy": best_val_acc,
+            }
+        )
+        print(
+            f"Tuning run lr={params['learning_rate']} dropout={params['dropout']} "
+            f"best_val_acc={best_val_acc:.4f}"
+        )
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir = RESULTS_DIR / "cnn"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_file = output_dir / "tuning_results.csv"
+
+    with output_file.open("w", newline="") as csvfile:
+        writer = csv.DictWriter(
+            csvfile,
+            fieldnames=["learning_rate", "dropout", "best_val_accuracy"],
+        )
+        writer.writeheader()
+        writer.writerows(results)
+
+    print(f"Saved tuning results to {output_file}")
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+File: evaluation/evaluate.py
+================================================================================
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
+import tensorflow as tf
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    precision_recall_fscore_support,
+)
+
+from config import RESULTS_DIR, USE_GRAYSCALE
+from training.data_pipeline import build_dataset
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Evaluate a trained model.")
+    parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument("--model_name", type=str, required=True)
+    parser.add_argument("--batch_size", type=int, default=32)
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+
+    model = tf.keras.models.load_model(args.model_path)
+    input_channels = model.input_shape[-1]
+
+    test_ds, label_to_index = build_dataset(
+        split_name="test",
+        batch_size=args.batch_size,
+        shuffle=False,
+        augment=False,
+        force_rgb=(USE_GRAYSCALE and input_channels == 3),
+    )
+
+    # Run predictions on the test set.
+    y_true: list[int] = []
+    y_pred: list[int] = []
+
+    for images, labels in test_ds:
+        probs = model.predict(images, verbose=0)
+        preds = np.argmax(probs, axis=1)
+        y_true.extend(labels.numpy().tolist())
+        y_pred.extend(preds.tolist())
+
+    labels = [label for label, idx in sorted(label_to_index.items(), key=lambda x: x[1])]
+
+    # Compute evaluation metrics.
+    accuracy = accuracy_score(y_true, y_pred)
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        y_true, y_pred, average="macro", zero_division=0
+    )
+
+    metrics = {
+        "accuracy": float(accuracy),
+        "precision_macro": float(precision),
+        "recall_macro": float(recall),
+        "f1_macro": float(f1),
+    }
+
+    output_dir = RESULTS_DIR / args.model_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+
+    report_text = classification_report(
+        y_true, y_pred, target_names=labels, digits=4, zero_division=0
+    )
+    (output_dir / "classification_report.txt").write_text(report_text)
+
+    # Save confusion matrix visualization.
+    cm = confusion_matrix(y_true, y_pred)
+    plt.figure(figsize=(10, 8))
+    sns.heatmap(cm, annot=False, cmap="Blues", xticklabels=labels, yticklabels=labels)
+    plt.title("Confusion Matrix")
+    plt.xlabel("Predicted")
+    plt.ylabel("True")
+    plt.tight_layout()
+    plt.savefig(output_dir / "confusion_matrix.png")
+    plt.close()
+
+    print("Evaluation complete.")
+    print(metrics)
+
+
+if __name__ == "__main__":
+    main()
+
+================================================================================
+File: evaluation/compare_models.py
+================================================================================
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+
+from config import RESULTS_DIR
+
+
+def load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text())
+
+
+def compute_overfit_gap(history: dict) -> float | None:
+    train_acc = history.get("accuracy", [])
+    val_acc = history.get("val_accuracy", [])
+    if not train_acc or not val_acc:
+        return None
+    return float(train_acc[-1] - val_acc[-1])
+
+
+def main() -> None:
+    # Aggregate metrics from both models for comparison.
+    model_names = ["cnn", "transfer"]
+    rows = []
+
+    for name in model_names:
+        metrics = load_json(RESULTS_DIR / name / "metrics.json")
+        history = load_json(RESULTS_DIR / name / "history.json")
+
+        rows.append(
+            {
+                "model": name,
+                "accuracy": metrics.get("accuracy"),
+                "f1_macro": metrics.get("f1_macro"),
+                "training_time_sec": (history.get("training_time_sec") or [None])[-1],
+                "overfit_gap": compute_overfit_gap(history),
+            }
+        )
+
+    output_csv = RESULTS_DIR / "comparison.csv"
+    with output_csv.open("w", newline="") as csvfile:
+        writer = csv.DictWriter(
+            csvfile,
+            fieldnames=[
+                "model",
+                "accuracy",
+                "f1_macro",
+                "training_time_sec",
+                "overfit_gap",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    labels = [row["model"] for row in rows]
+    accuracies = [row["accuracy"] or 0.0 for row in rows]
+    f1_scores = [row["f1_macro"] or 0.0 for row in rows]
+
+    x = range(len(labels))
+    plt.figure(figsize=(8, 5))
+    plt.bar(x, accuracies, width=0.4, label="Accuracy")
+    plt.bar([i + 0.4 for i in x], f1_scores, width=0.4, label="F1 Macro")
+    plt.xticks([i + 0.2 for i in x], labels)
+    plt.ylim(0, 1)
+    plt.title("Model Comparison")
+    plt.ylabel("Score")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(RESULTS_DIR / "comparison.png")
+    plt.close()
+
+    print(f"Saved comparison to {output_csv}")
+
+
+if __name__ == "__main__":
+    main()

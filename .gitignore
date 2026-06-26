@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual Environment
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# VS Code
+.vscode/
+
+# Dataset
+dataset/
+datasets/
+
+# Model Weights
+*.h5
+*.keras
+*.ckpt
+
+# TensorFlow Logs
+logs/
+
+# Mac
+.DS_Store
