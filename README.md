@@ -126,52 +126,44 @@ Prediction
 ```
 
 ---
+📈 Results
 
-# 📈 Results
+This project evaluates and compares the performance of a Custom CNN and a Transfer Learning model.
 
-## Training Accuracy
-
-> Replace with your screenshot
-
-```text
-CNN Model:
+🎯 Training Accuracy
+🧠 Custom CNN
+```
 ```
 ![Accuracy](results/cnn/accuracy.png)
-
 ```
-```text
-Transfer Model:
+
+
+
+🚀 Transfer Learning
+```
+```
 ```
 ![Accuracy](results/transfer/accuracy.png)
-
 ---
 
-##Training Loss
-```text
-CNN Model:
-```
+
+
+📉 Training Loss
+🧠 Custom CNN
 ![Loss](results/cnn/loss.png)
-```text
-Transfer Model:
-```
+
+🚀 Transfer Learning
 ![Loss](results/transfer/loss.png)
----
 
-## Confusion Matrix
+📊 Confusion Matrix
+🧠 Custom CNN
 
-```markdown
-![Confusion Matrix](assets/confusion_matrix.png)
-```
+![Confusion Matrix](results/cnn/confusion_matrix.png)
 
----
+🚀 Transfer Learning
 
-## Sample Predictions
+![Confusion Matrix](results/transfer/confusion_matrix.png)
 
-```markdown
-![Prediction](assets/prediction.png)
-```
-
----
 
 # 🌐 Flask Web Application
 
