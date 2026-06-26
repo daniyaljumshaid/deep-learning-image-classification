@@ -126,36 +126,37 @@ Prediction
 ```
 
 ---
-📈 Results
+## 📈 Results
 
 This project evaluates and compares the performance of a Custom CNN and a Transfer Learning model.
 
 🎯 Training Accuracy
+
 🧠 Custom CNN
 ```
-```
+
 ![Accuracy](results/cnn/accuracy.png)
-```
 
 
 
 🚀 Transfer Learning
 ```
-```
-```
 ![Accuracy](results/transfer/accuracy.png)
----
 
 
 
 📉 Training Loss
+
 🧠 Custom CNN
 ![Loss](results/cnn/loss.png)
+
 
 🚀 Transfer Learning
 ![Loss](results/transfer/loss.png)
 
+
 📊 Confusion Matrix
+
 🧠 Custom CNN
 
 ![Confusion Matrix](results/cnn/confusion_matrix.png)
